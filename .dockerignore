@@ -1,0 +1,14 @@
+.git/
+.venv/
+build/
+obj_dir/
+__pycache__/
+*.py[cod]
+*.elf
+*.dis
+*.bin
+*.log
+*.vcd
+*.fst
+*.ghw
+.DS_Store

@@ -1,0 +1,24 @@
+# Build & simulation artifacts
+build/
+obj_dir/
+*.elf
+*.dis
+*.bin
+*.log
+*.vcd
+*.fst
+*.ghw
+
+# Python / uv
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Editor / OS
+.DS_Store
+*.swp
+*~
+.vscode/
+.idea/

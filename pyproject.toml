@@ -1,0 +1,8 @@
+[project]
+name = "rv-simt"
+version = "0.1.0"
+description = "Educational and research miniature RISC-V SIMT GPU"
+requires-python = ">=3.10"
+dependencies = [
+    "pyelftools>=0.31",
+]
