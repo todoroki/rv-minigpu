@@ -5,5 +5,6 @@
 ## ドキュメント一覧
 
 - [architecture_plan.md](./architecture_plan.md) — **確定版アーキテクチャ実行計画書**（基本方針、全10段階の設計詳細、メモリマップ、検証方式、G7以降の拡張領域）
+- [dev_notes.md](./dev_notes.md) — **開発ノート・つまずきポイント集**（実装中に直面したツールチェーン、Docker/uv、Verilator、検証の知見）
 
 *(各ステージの実装が進むごとに、`c1_single_cycle.md`, `g4_multi_warp.md` のような段階別の解説記事をここに追加していきます)*

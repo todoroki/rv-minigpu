@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Python Golden Model for rv-simt (C1: Single-Cycle RV32I)."""
+"""Python Golden Model for rv-simt (C1: Single-Cycle RV32I, G1: 1-Warp SIMT)."""
 
 import argparse
 import struct
@@ -26,18 +26,29 @@ def s32(val: int) -> int:
     return sext(val & 0xFFFFFFFF, 32)
 
 
+class MemoryOutOfBoundsError(RuntimeError):
+    pass
+
+
+class DivergenceError(RuntimeError):
+    pass
+
+
 class MemorySpace:
     def __init__(self) -> None:
         self.imem = bytearray(IMEM_SIZE)
         self.dmem = bytearray(DMEM_SIZE)
 
-    def _resolve(self, addr: int, size: int) -> tuple[bytearray, int]:
+    def _resolve(self, addr: int, size: int, pc: int = 0, tid: int = 0) -> tuple[bytearray, int]:
         addr = u32(addr)
         if IMEM_BASE <= addr and addr + size <= IMEM_BASE + IMEM_SIZE:
             return self.imem, addr - IMEM_BASE
         if DMEM_BASE <= addr and addr + size <= DMEM_BASE + DMEM_SIZE:
             return self.dmem, addr - DMEM_BASE
-        raise ValueError(f"Memory access out of bounds: 0x{addr:08x} (size={size})")
+        raise MemoryOutOfBoundsError(
+            f"Memory access out of bounds: addr=0x{addr:08x} size={size} "
+            f"at pc=0x{pc:08x} tid={tid}"
+        )
 
     def load_elf(self, elf_path: Path) -> int:
         with elf_path.open("rb") as f:
@@ -57,41 +68,61 @@ class MemorySpace:
                     buf[offset + filesz : offset + memsz] = b"\x00" * (memsz - filesz)
             return u32(elf.header["e_entry"])
 
-    def read_u8(self, addr: int) -> int:
-        buf, off = self._resolve(addr, 1)
+    def read_u8(self, addr: int, pc: int = 0, tid: int = 0) -> int:
+        buf, off = self._resolve(addr, 1, pc, tid)
         return buf[off]
 
-    def read_u16(self, addr: int) -> int:
-        buf, off = self._resolve(addr, 2)
+    def read_u16(self, addr: int, pc: int = 0, tid: int = 0) -> int:
+        buf, off = self._resolve(addr, 2, pc, tid)
         return struct.unpack_from("<H", buf, off)[0]
 
-    def read_u32(self, addr: int) -> int:
-        buf, off = self._resolve(addr, 4)
+    def read_u32(self, addr: int, pc: int = 0, tid: int = 0) -> int:
+        buf, off = self._resolve(addr, 4, pc, tid)
         return struct.unpack_from("<I", buf, off)[0]
 
-    def write_u8(self, addr: int, val: int) -> None:
-        buf, off = self._resolve(addr, 1)
+    def write_u8(self, addr: int, val: int, pc: int = 0, tid: int = 0) -> None:
+        buf, off = self._resolve(addr, 1, pc, tid)
         buf[off] = val & 0xFF
 
-    def write_u16(self, addr: int, val: int) -> None:
-        buf, off = self._resolve(addr, 2)
+    def write_u16(self, addr: int, val: int, pc: int = 0, tid: int = 0) -> None:
+        buf, off = self._resolve(addr, 2, pc, tid)
         struct.pack_into("<H", buf, off, val & 0xFFFF)
 
-    def write_u32(self, addr: int, val: int) -> None:
-        buf, off = self._resolve(addr, 4)
+    def write_u32(self, addr: int, val: int, pc: int = 0, tid: int = 0) -> None:
+        buf, off = self._resolve(addr, 4, pc, tid)
         struct.pack_into("<I", buf, off, val & 0xFFFFFFFF)
 
 
-def run_c1(elf_path: Path, log_path: Path, dump_path: Path | None, max_cycles: int) -> None:
+def read_csr(csr_addr: int, tid: int, wid: int, num_threads: int, num_warps: int, pc: int) -> int:
+    if csr_addr == 0xCC0:
+        return tid
+    if csr_addr == 0xCC1:
+        return wid
+    if csr_addr == 0xCC2:
+        return num_threads
+    if csr_addr == 0xCC3:
+        return num_warps
+    raise ValueError(f"Unsupported CSR addr=0x{csr_addr:03x} at pc=0x{pc:08x}")
+
+
+def run_sim(
+    elf_path: Path,
+    log_path: Path,
+    dump_path: Path | None,
+    max_cycles: int,
+    num_threads: int,
+) -> None:
     mem = MemorySpace()
     pc = mem.load_elf(elf_path)
-    regs = [0] * 32
+    regs = [[0] * 32 for _ in range(num_threads)]
+    wid = 0
+    num_warps = 1
 
     log_lines: list[str] = []
     halted = False
 
     for _ in range(max_cycles):
-        inst = mem.read_u32(pc)
+        inst = mem.read_u32(pc, pc=pc, tid=0)
         opcode = inst & 0x7F
         rd = (inst >> 7) & 0x1F
         funct3 = (inst >> 12) & 0x7
@@ -117,147 +148,193 @@ def run_c1(elf_path: Path, log_path: Path, dump_path: Path | None, max_cycles: i
             21,
         )
 
-        next_pc = u32(pc + 4)
-        rd_write = False
-        wdata = 0
-        mem_wstrb = 0
-        mem_addr = 0
-        mem_wdata = 0
+        lane_next_pcs: list[int] = []
+        lane_branch_taken: list[bool] = []
+        pending_stores: list[tuple[int, int, int, int]] = []  # (tid, addr, funct3, v2)
 
-        v1 = regs[rs1]
-        v2 = regs[rs2]
-
-        if opcode == 0x37:  # LUI
-            rd_write = True
-            wdata = imm_u
-        elif opcode == 0x17:  # AUIPC
-            rd_write = True
-            wdata = u32(pc + imm_u)
-        elif opcode == 0x6F:  # JAL
-            rd_write = True
-            wdata = u32(pc + 4)
-            next_pc = u32(pc + imm_j)
-        elif opcode == 0x67:  # JALR
-            rd_write = True
-            wdata = u32(pc + 4)
-            next_pc = u32((v1 + imm_i) & ~1)
-        elif opcode == 0x63:  # BRANCH
+        for tid in range(num_threads):
+            next_pc = u32(pc + 4)
+            rd_write = False
+            wdata = 0
+            mem_wstrb = 0
+            mem_addr = 0
+            mem_wdata = 0
             taken = False
-            if funct3 == 0x0:
-                taken = v1 == v2
-            elif funct3 == 0x1:
-                taken = v1 != v2
-            elif funct3 == 0x4:
-                taken = s32(v1) < s32(v2)
-            elif funct3 == 0x5:
-                taken = s32(v1) >= s32(v2)
-            elif funct3 == 0x6:
-                taken = v1 < v2
-            elif funct3 == 0x7:
-                taken = v1 >= v2
-            else:
-                raise ValueError(f"Unknown branch funct3={funct3} at pc=0x{pc:08x}")
-            if taken:
-                next_pc = u32(pc + imm_b)
-        elif opcode == 0x03:  # LOAD
-            addr = u32(v1 + imm_i)
-            rd_write = True
-            if funct3 == 0x0:  # LB
-                wdata = u32(sext(mem.read_u8(addr), 8))
-            elif funct3 == 0x1:  # LH
-                wdata = u32(sext(mem.read_u16(addr), 16))
-            elif funct3 == 0x2:  # LW
-                wdata = mem.read_u32(addr)
-            elif funct3 == 0x4:  # LBU
-                wdata = mem.read_u8(addr)
-            elif funct3 == 0x5:  # LHU
-                wdata = mem.read_u16(addr)
-            else:
-                raise ValueError(f"Unknown load funct3={funct3} at pc=0x{pc:08x}")
-        elif opcode == 0x23:  # STORE
-            addr = u32(v1 + imm_s)
-            byte_off = addr & 0x3
-            mem_addr = addr & ~0x3
-            if funct3 == 0x0:  # SB
-                mem.write_u8(addr, v2)
-                mem_wstrb = 0x1 << byte_off
-                mem_wdata = u32((v2 & 0xFF) << (8 * byte_off))
-            elif funct3 == 0x1:  # SH
-                mem.write_u16(addr, v2)
-                mem_wstrb = 0x3 << byte_off
-                mem_wdata = u32((v2 & 0xFFFF) << (8 * byte_off))
-            elif funct3 == 0x2:  # SW
-                mem.write_u32(addr, v2)
-                mem_wstrb = 0xF
-                mem_wdata = u32(v2)
-            else:
-                raise ValueError(f"Unknown store funct3={funct3} at pc=0x{pc:08x}")
-        elif opcode == 0x13:  # OP-IMM
-            rd_write = True
-            shamt = rs2
-            if funct3 == 0x0:  # ADDI
-                wdata = u32(v1 + imm_i)
-            elif funct3 == 0x2:  # SLTI
-                wdata = 1 if s32(v1) < imm_i else 0
-            elif funct3 == 0x3:  # SLTIU
-                wdata = 1 if v1 < u32(imm_i) else 0
-            elif funct3 == 0x4:  # XORI
-                wdata = u32(v1 ^ u32(imm_i))
-            elif funct3 == 0x6:  # ORI
-                wdata = u32(v1 | u32(imm_i))
-            elif funct3 == 0x7:  # ANDI
-                wdata = u32(v1 & u32(imm_i))
-            elif funct3 == 0x1:  # SLLI
-                wdata = u32(v1 << shamt)
-            elif funct3 == 0x5:
-                if (funct7 & 0x20) != 0:  # SRAI
-                    wdata = u32(s32(v1) >> shamt)
-                else:  # SRLI
-                    wdata = u32(v1 >> shamt)
-            else:
-                raise ValueError(f"Unknown op-imm funct3={funct3} at pc=0x{pc:08x}")
-        elif opcode == 0x33:  # OP
-            rd_write = True
-            shamt = v2 & 0x1F
-            if funct3 == 0x0:
-                wdata = u32(v1 - v2) if (funct7 & 0x20) else u32(v1 + v2)
-            elif funct3 == 0x1:  # SLL
-                wdata = u32(v1 << shamt)
-            elif funct3 == 0x2:  # SLT
-                wdata = 1 if s32(v1) < s32(v2) else 0
-            elif funct3 == 0x3:  # SLTU
-                wdata = 1 if v1 < v2 else 0
-            elif funct3 == 0x4:  # XOR
-                wdata = u32(v1 ^ v2)
-            elif funct3 == 0x5:
-                wdata = u32(s32(v1) >> shamt) if (funct7 & 0x20) else u32(v1 >> shamt)
-            elif funct3 == 0x6:  # OR
-                wdata = u32(v1 | v2)
-            elif funct3 == 0x7:  # AND
-                wdata = u32(v1 & v2)
-            else:
-                raise ValueError(f"Unknown op funct3={funct3} at pc=0x{pc:08x}")
-        elif opcode == 0x0B:  # custom-0: GPU_EXIT (funct3=0)
-            if funct3 == 0x0:
-                halted = True
-            else:
-                raise ValueError(f"Unknown custom-0 funct3={funct3} at pc=0x{pc:08x}")
-        else:
-            raise ValueError(f"Unsupported opcode=0x{opcode:02x} inst=0x{inst:08x} at pc=0x{pc:08x}")
 
-        norm_rd = rd if (rd_write and rd != 0) else 0
-        norm_wdata = u32(wdata) if norm_rd != 0 else 0
-        if norm_rd != 0:
-            regs[norm_rd] = norm_wdata
+            v1 = regs[tid][rs1]
+            v2 = regs[tid][rs2]
 
-        log_lines.append(
-            f"0,0,0x{pc:08x},0x{inst:08x},{norm_rd},0x{norm_wdata:08x},"
-            f"0x{mem_wstrb:01x},0x{mem_addr:08x},0x{mem_wdata:08x}"
-        )
+            if opcode == 0x37:  # LUI
+                rd_write = True
+                wdata = imm_u
+            elif opcode == 0x17:  # AUIPC
+                rd_write = True
+                wdata = u32(pc + imm_u)
+            elif opcode == 0x6F:  # JAL
+                rd_write = True
+                wdata = u32(pc + 4)
+                next_pc = u32(pc + imm_j)
+            elif opcode == 0x67:  # JALR
+                rd_write = True
+                wdata = u32(pc + 4)
+                next_pc = u32((v1 + imm_i) & ~1)
+            elif opcode == 0x63:  # BRANCH
+                if funct3 == 0x0:
+                    taken = v1 == v2
+                elif funct3 == 0x1:
+                    taken = v1 != v2
+                elif funct3 == 0x4:
+                    taken = s32(v1) < s32(v2)
+                elif funct3 == 0x5:
+                    taken = s32(v1) >= s32(v2)
+                elif funct3 == 0x6:
+                    taken = v1 < v2
+                elif funct3 == 0x7:
+                    taken = v1 >= v2
+                else:
+                    raise ValueError(f"Unknown branch funct3={funct3} at pc=0x{pc:08x}")
+                if taken:
+                    next_pc = u32(pc + imm_b)
+                lane_branch_taken.append(taken)
+            elif opcode == 0x03:  # LOAD
+                addr = u32(v1 + imm_i)
+                rd_write = True
+                if funct3 == 0x0:  # LB
+                    wdata = u32(sext(mem.read_u8(addr, pc, tid), 8))
+                elif funct3 == 0x1:  # LH
+                    wdata = u32(sext(mem.read_u16(addr, pc, tid), 16))
+                elif funct3 == 0x2:  # LW
+                    wdata = mem.read_u32(addr, pc, tid)
+                elif funct3 == 0x4:  # LBU
+                    wdata = mem.read_u8(addr, pc, tid)
+                elif funct3 == 0x5:  # LHU
+                    wdata = mem.read_u16(addr, pc, tid)
+                else:
+                    raise ValueError(f"Unknown load funct3={funct3} at pc=0x{pc:08x}")
+            elif opcode == 0x23:  # STORE
+                addr = u32(v1 + imm_s)
+                byte_off = addr & 0x3
+                mem_addr = addr & ~0x3
+                if funct3 == 0x0:  # SB
+                    mem_wstrb = 0x1 << byte_off
+                    mem_wdata = u32((v2 & 0xFF) << (8 * byte_off))
+                elif funct3 == 0x1:  # SH
+                    mem_wstrb = 0x3 << byte_off
+                    mem_wdata = u32((v2 & 0xFFFF) << (8 * byte_off))
+                elif funct3 == 0x2:  # SW
+                    mem_wstrb = 0xF
+                    mem_wdata = u32(v2)
+                else:
+                    raise ValueError(f"Unknown store funct3={funct3} at pc=0x{pc:08x}")
+                pending_stores.append((tid, addr, funct3, v2))
+            elif opcode == 0x13:  # OP-IMM
+                rd_write = True
+                shamt = rs2
+                if funct3 == 0x0:  # ADDI
+                    wdata = u32(v1 + imm_i)
+                elif funct3 == 0x2:  # SLTI
+                    wdata = 1 if s32(v1) < imm_i else 0
+                elif funct3 == 0x3:  # SLTIU
+                    wdata = 1 if v1 < u32(imm_i) else 0
+                elif funct3 == 0x4:  # XORI
+                    wdata = u32(v1 ^ u32(imm_i))
+                elif funct3 == 0x6:  # ORI
+                    wdata = u32(v1 | u32(imm_i))
+                elif funct3 == 0x7:  # ANDI
+                    wdata = u32(v1 & u32(imm_i))
+                elif funct3 == 0x1:  # SLLI
+                    wdata = u32(v1 << shamt)
+                elif funct3 == 0x5:
+                    if (funct7 & 0x20) != 0:  # SRAI
+                        wdata = u32(s32(v1) >> shamt)
+                    else:  # SRLI
+                        wdata = u32(v1 >> shamt)
+                else:
+                    raise ValueError(f"Unknown op-imm funct3={funct3} at pc=0x{pc:08x}")
+            elif opcode == 0x33:  # OP (+ Zmmul)
+                rd_write = True
+                if funct7 == 0x01:  # Zmmul
+                    if funct3 == 0x0:  # MUL
+                        wdata = u32(s32(v1) * s32(v2))
+                    elif funct3 == 0x1:  # MULH
+                        wdata = u32((s32(v1) * s32(v2)) >> 32)
+                    elif funct3 == 0x2:  # MULHSU
+                        wdata = u32((s32(v1) * u32(v2)) >> 32)
+                    elif funct3 == 0x3:  # MULHU
+                        wdata = u32((u32(v1) * u32(v2)) >> 32)
+                    else:
+                        raise ValueError(f"Unsupported MULDIV funct3={funct3} at pc=0x{pc:08x}")
+                else:
+                    shamt = v2 & 0x1F
+                    if funct3 == 0x0:
+                        wdata = u32(v1 - v2) if (funct7 & 0x20) else u32(v1 + v2)
+                    elif funct3 == 0x1:  # SLL
+                        wdata = u32(v1 << shamt)
+                    elif funct3 == 0x2:  # SLT
+                        wdata = 1 if s32(v1) < s32(v2) else 0
+                    elif funct3 == 0x3:  # SLTU
+                        wdata = 1 if v1 < v2 else 0
+                    elif funct3 == 0x4:  # XOR
+                        wdata = u32(v1 ^ v2)
+                    elif funct3 == 0x5:
+                        wdata = u32(s32(v1) >> shamt) if (funct7 & 0x20) else u32(v1 >> shamt)
+                    elif funct3 == 0x6:  # OR
+                        wdata = u32(v1 | v2)
+                    elif funct3 == 0x7:  # AND
+                        wdata = u32(v1 & v2)
+                    else:
+                        raise ValueError(f"Unknown op funct3={funct3} at pc=0x{pc:08x}")
+            elif opcode == 0x73:  # SYSTEM (CSRRS read-only)
+                if funct3 == 0x2:
+                    csr_addr = (inst >> 20) & 0xFFF
+                    rd_write = True
+                    wdata = read_csr(csr_addr, tid, wid, num_threads, num_warps, pc)
+                else:
+                    raise ValueError(f"Unsupported SYSTEM funct3={funct3} at pc=0x{pc:08x}")
+            elif opcode == 0x0B:  # custom-0: GPU_EXIT (funct3=0)
+                if funct3 == 0x0:
+                    halted = True
+                else:
+                    raise ValueError(f"Unknown custom-0 funct3={funct3} at pc=0x{pc:08x}")
+            else:
+                raise ValueError(
+                    f"Unsupported opcode=0x{opcode:02x} inst=0x{inst:08x} at pc=0x{pc:08x}"
+                )
+
+            norm_rd = rd if (rd_write and rd != 0) else 0
+            norm_wdata = u32(wdata) if norm_rd != 0 else 0
+            if norm_rd != 0:
+                regs[tid][norm_rd] = norm_wdata
+
+            log_lines.append(
+                f"{wid},{tid},0x{pc:08x},0x{inst:08x},{norm_rd},0x{norm_wdata:08x},"
+                f"0x{mem_wstrb:01x},0x{mem_addr:08x},0x{mem_wdata:08x}"
+            )
+            lane_next_pcs.append(next_pc)
+
+        # Divergence checks for G1 lockstep mode
+        if opcode == 0x63 and len(set(lane_branch_taken)) > 1:
+            raise DivergenceError(
+                f"Branch divergence detected at pc=0x{pc:08x}: taken={lane_branch_taken}"
+            )
+        if opcode == 0x67 and len(set(lane_next_pcs)) > 1:
+            raise DivergenceError(
+                f"JALR target divergence detected at pc=0x{pc:08x}: "
+                f"targets={[hex(p) for p in lane_next_pcs]}"
+            )
+
+        # Commit stores in ascending tid order (last-writer-wins)
+        for tid, addr, f3, v2 in pending_stores:
+            if f3 == 0x0:
+                mem.write_u8(addr, v2, pc, tid)
+            elif f3 == 0x1:
+                mem.write_u16(addr, v2, pc, tid)
+            elif f3 == 0x2:
+                mem.write_u32(addr, v2, pc, tid)
 
         if halted:
             break
-        pc = next_pc
+        pc = lane_next_pcs[0]
     else:
         raise RuntimeError(f"Simulation exceeded max_cycles={max_cycles}")
 
@@ -272,13 +349,15 @@ def run_c1(elf_path: Path, log_path: Path, dump_path: Path | None, max_cycles: i
 def main() -> int:
     parser = argparse.ArgumentParser(description="rv-simt Python Golden Model")
     parser.add_argument("elf", type=Path, help="Path to kernel ELF")
-    parser.add_argument("--mode", default="c1", choices=["c1"], help="Execution mode")
+    parser.add_argument("--mode", default="c1", choices=["c1", "g1"], help="Execution mode")
+    parser.add_argument("--threads", type=int, default=None, help="Number of threads per warp")
     parser.add_argument("--log", type=Path, required=True, help="Output commit log path")
     parser.add_argument("--dump", type=Path, default=None, help="Output DMEM binary dump path")
     parser.add_argument("--max-cycles", type=int, default=100000, help="Max instructions")
     args = parser.parse_args()
 
-    run_c1(args.elf, args.log, args.dump, args.max_cycles)
+    num_threads = args.threads if args.threads is not None else (4 if args.mode == "g1" else 1)
+    run_sim(args.elf, args.log, args.dump, args.max_cycles, num_threads)
     return 0
 
 

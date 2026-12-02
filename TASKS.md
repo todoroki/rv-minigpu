@@ -13,8 +13,8 @@
 | **C1** | **Single-Cycle RV32I** | `00_add_scalar` のELF生成、Python Golden ModelとC1 RTLのコミットログ・メモリダンプ完全一致 | `[x] Done` |
 | **C2** | **Multi-Cycle RV32I** | `valid/ready` メモリI/FとFSM制御を導入し、`00_add_scalar` がGoldenと完全一致 | `[ ] Next` |
 | **C3** | **5-Stage Pipelined CPU** | ハザード検出・フォワーディング・フラッシュを実装し、`00_add_scalar` がGoldenと完全一致 | `[ ] Todo` |
-| **G1** | **SIMD化 (1 Warp × 4レーン)** | 4並列演算、`Zmmul`、`csrr(tid)` を実装し、`01_vecadd` がGoldenと完全一致 | `[ ] Todo` |
-| **G2** | **分岐発散と再収束** | スレッド別PCと「最大深さ＋最小PC優先」再収束を実装し、`02_relu_div` が完全一致 | `[ ] Todo` |
+| **G1** | **SIMD化 (1 Warp × 4レーン)** | 4並列演算、`Zmmul`、`csrr(tid)` を実装し、`01_vecadd` がGoldenと完全一致 | `[x] Done` |
+| **G2** | **分岐発散と再収束** | スレッド別PCと「最大深さ＋最小PC優先」再収束を実装し、`02_relu_div` が完全一致 | `[ ] Next` |
 | **G3** | **1 Warp パイプライン＋高遅延DRAM** | パイプライン＋Scoreboard＋高遅延メモリで `03_mem_stream` が一致（低IPCを実測） | `[ ] Todo` |
 | **G4** | **Multi-Warp ＋ スケジューラ** | 4 Warp化＋RR/GTOスケジューラ＋可視化ツール稼働。`03_mem_stream` で遅延隠蔽を証明 | `[ ] Todo` |
 | **G5** | **Memory Coalescer** | 8レーン化＋Coalescer＋Local Mem実装。`04_coalesce_bench` でストライド差を計測 | `[ ] Todo` |
@@ -66,13 +66,13 @@
 
 ### Phase 2: GPU基礎ライン（G1 〜 G4）
 
-#### G1: SIMD化（1 Warp × 4レーン）
+#### G1: SIMD化（1 Warp × 4レーン）— ★完了
 **Goal:** C1のシンプルな単一サイクル構造をベースに、パイプライン無しで「1命令を4スレッド同時に実行するSIMTの基本」を動かす。
-- [ ] `stages/c1_single_cycle/` を `stages/g1_single_warp/` にコピー
-- [ ] ALU・レジスタファイルを4レーン並列化、`Zmmul`（`mul` 命令）追加
-- [ ] `csrr` による `tid` 取得対応
-- [ ] Python Golden Modelに1 Warp・4レーンモードを追加
-- [ ] `sw/kernels/01_vecadd/` を実行し、全4レーンのコミットログが一致して `PASS`
+- [x] `stages/c1_single_cycle/` を `stages/g1_single_warp/` にコピー
+- [x] ALU・レジスタファイルを4レーン並列化、`Zmmul`（`mul` / `mulh` / `mulhsu` / `mulhu`）追加
+- [x] `csrr` による `tid` / `wid` / `num_threads` / `num_warps` 取得対応
+- [x] Python Golden Modelに1 Warp・4レーンモードを追加（OOB・分岐発散検出含む）
+- [x] `sw/kernels/01_vecadd/` を実行し、全4レーンのコミットログとDMEMダンプが一致して `PASS`
 
 #### G2: 分岐発散と再収束
 **Goal:** コンパイラ改造なしで `if-else` や `for` ループを含むCカーネルが正しく分岐・合流（再収束）するようにする。
