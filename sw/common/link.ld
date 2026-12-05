@@ -11,6 +11,7 @@ SECTIONS
     .text : {
         *(.text.init)
         *(.text*)
+        *(.high_text)
     } > IMEM
 
     .rodata : ALIGN(4) {

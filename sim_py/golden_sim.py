@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Python Golden Model for rv-simt (C1: Single-Cycle RV32I, G1: 1-Warp SIMT)."""
+"""Python Golden Model for rv-simt (C1: RV32I, G1: Lockstep SIMT, G2: Divergent SIMT)."""
 
 import argparse
 import struct
@@ -34,19 +34,31 @@ class DivergenceError(RuntimeError):
     pass
 
 
+class CallDepthError(RuntimeError):
+    pass
+
+
 class MemorySpace:
     def __init__(self) -> None:
         self.imem = bytearray(IMEM_SIZE)
         self.dmem = bytearray(DMEM_SIZE)
 
-    def _resolve(self, addr: int, size: int, pc: int = 0, tid: int = 0) -> tuple[bytearray, int]:
+    def _resolve(
+        self,
+        addr: int,
+        size: int,
+        pc: int = 0,
+        tid: int = 0,
+        allow_imem: bool = True,
+        allow_dmem: bool = True,
+    ) -> tuple[bytearray, int]:
         addr = u32(addr)
-        if IMEM_BASE <= addr and addr + size <= IMEM_BASE + IMEM_SIZE:
+        if allow_imem and IMEM_BASE <= addr and addr + size <= IMEM_BASE + IMEM_SIZE:
             return self.imem, addr - IMEM_BASE
-        if DMEM_BASE <= addr and addr + size <= DMEM_BASE + DMEM_SIZE:
+        if allow_dmem and DMEM_BASE <= addr and addr + size <= DMEM_BASE + DMEM_SIZE:
             return self.dmem, addr - DMEM_BASE
         raise MemoryOutOfBoundsError(
-            f"Memory access out of bounds: addr=0x{addr:08x} size={size} "
+            f"Memory access out of bounds or invalid region: addr=0x{addr:08x} size={size} "
             f"at pc=0x{pc:08x} tid={tid}"
         )
 
@@ -68,6 +80,10 @@ class MemorySpace:
                     buf[offset + filesz : offset + memsz] = b"\x00" * (memsz - filesz)
             return u32(elf.header["e_entry"])
 
+    def fetch_u32(self, addr: int) -> int:
+        buf, off = self._resolve(addr, 4, pc=addr, tid=0, allow_imem=True, allow_dmem=False)
+        return struct.unpack_from("<I", buf, off)[0]
+
     def read_u8(self, addr: int, pc: int = 0, tid: int = 0) -> int:
         buf, off = self._resolve(addr, 1, pc, tid)
         return buf[off]
@@ -81,15 +97,15 @@ class MemorySpace:
         return struct.unpack_from("<I", buf, off)[0]
 
     def write_u8(self, addr: int, val: int, pc: int = 0, tid: int = 0) -> None:
-        buf, off = self._resolve(addr, 1, pc, tid)
+        buf, off = self._resolve(addr, 1, pc, tid, allow_imem=False, allow_dmem=True)
         buf[off] = val & 0xFF
 
     def write_u16(self, addr: int, val: int, pc: int = 0, tid: int = 0) -> None:
-        buf, off = self._resolve(addr, 2, pc, tid)
+        buf, off = self._resolve(addr, 2, pc, tid, allow_imem=False, allow_dmem=True)
         struct.pack_into("<H", buf, off, val & 0xFFFF)
 
     def write_u32(self, addr: int, val: int, pc: int = 0, tid: int = 0) -> None:
-        buf, off = self._resolve(addr, 4, pc, tid)
+        buf, off = self._resolve(addr, 4, pc, tid, allow_imem=False, allow_dmem=True)
         struct.pack_into("<I", buf, off, val & 0xFFFFFFFF)
 
 
@@ -105,24 +121,59 @@ def read_csr(csr_addr: int, tid: int, wid: int, num_threads: int, num_warps: int
     raise ValueError(f"Unsupported CSR addr=0x{csr_addr:03x} at pc=0x{pc:08x}")
 
 
+def reconverge_select(
+    pcs: list[int], call_depths: list[int], eligible: list[bool]
+) -> tuple[bool, int, list[bool]]:
+    eligible_indices = [t for t, ok in enumerate(eligible) if ok]
+    if not eligible_indices:
+        return False, 0, [False] * len(pcs)
+
+    max_depth = max(call_depths[t] for t in eligible_indices)
+    min_pc = min(pcs[t] for t in eligible_indices if call_depths[t] == max_depth)
+    active_mask = [
+        eligible[t] and (call_depths[t] == max_depth) and (pcs[t] == min_pc)
+        for t in range(len(pcs))
+    ]
+    return True, min_pc, active_mask
+
+
 def run_sim(
     elf_path: Path,
     log_path: Path,
     dump_path: Path | None,
     max_cycles: int,
     num_threads: int,
+    mode: str,
 ) -> None:
     mem = MemorySpace()
-    pc = mem.load_elf(elf_path)
+    entry_pc = mem.load_elf(elf_path)
     regs = [[0] * 32 for _ in range(num_threads)]
+    pcs = [entry_pc] * num_threads
+    call_depths = [0] * num_threads
+    exited = [False] * num_threads
     wid = 0
     num_warps = 1
 
     log_lines: list[str] = []
-    halted = False
+    total_warp_cycles = 0
+    total_active_thread_insts = 0
 
     for _ in range(max_cycles):
-        inst = mem.read_u32(pc, pc=pc, tid=0)
+        if mode == "g2":
+            eligible = [not e for e in exited]
+            any_eligible, pc, active_mask = reconverge_select(pcs, call_depths, eligible)
+            if not any_eligible:
+                break
+        else:
+            if all(exited):
+                break
+            pc = pcs[0]
+            active_mask = [not e for e in exited]
+
+        total_warp_cycles += 1
+        total_active_thread_insts += sum(1 for a in active_mask if a)
+
+        inst = mem.fetch_u32(pc)
         opcode = inst & 0x7F
         rd = (inst >> 7) & 0x1F
         funct3 = (inst >> 12) & 0x7
@@ -148,11 +199,19 @@ def run_sim(
             21,
         )
 
-        lane_next_pcs: list[int] = []
+        # Call/Return detection (track x1/ra only; -mno-relax expands `call` to auipc ra + jalr ra, off(ra))
+        is_call = (opcode == 0x6F and rd == 1) or (opcode == 0x67 and rd == 1)
+        is_ret = opcode == 0x67 and rd != 1 and rs1 == 1
+
+        lane_next_pcs: list[int] = list(pcs)
         lane_branch_taken: list[bool] = []
+        lane_jalr_targets: list[int] = []
         pending_stores: list[tuple[int, int, int, int]] = []  # (tid, addr, funct3, v2)
 
         for tid in range(num_threads):
+            if not active_mask[tid]:
+                continue
+
             next_pc = u32(pc + 4)
             rd_write = False
             wdata = 0
@@ -160,6 +219,7 @@ def run_sim(
             mem_addr = 0
             mem_wdata = 0
             taken = False
+            lane_exit = False
 
             v1 = regs[tid][rs1]
             v2 = regs[tid][rs2]
@@ -178,6 +238,7 @@ def run_sim(
                 rd_write = True
                 wdata = u32(pc + 4)
                 next_pc = u32((v1 + imm_i) & ~1)
+                lane_jalr_targets.append(next_pc)
             elif opcode == 0x63:  # BRANCH
                 if funct3 == 0x0:
                     taken = v1 == v2
@@ -293,7 +354,7 @@ def run_sim(
                     raise ValueError(f"Unsupported SYSTEM funct3={funct3} at pc=0x{pc:08x}")
             elif opcode == 0x0B:  # custom-0: GPU_EXIT (funct3=0)
                 if funct3 == 0x0:
-                    halted = True
+                    lane_exit = True
                 else:
                     raise ValueError(f"Unknown custom-0 funct3={funct3} at pc=0x{pc:08x}")
             else:
@@ -310,18 +371,32 @@ def run_sim(
                 f"{wid},{tid},0x{pc:08x},0x{inst:08x},{norm_rd},0x{norm_wdata:08x},"
                 f"0x{mem_wstrb:01x},0x{mem_addr:08x},0x{mem_wdata:08x}"
             )
-            lane_next_pcs.append(next_pc)
 
-        # Divergence checks for G1 lockstep mode
-        if opcode == 0x63 and len(set(lane_branch_taken)) > 1:
-            raise DivergenceError(
-                f"Branch divergence detected at pc=0x{pc:08x}: taken={lane_branch_taken}"
-            )
-        if opcode == 0x67 and len(set(lane_next_pcs)) > 1:
-            raise DivergenceError(
-                f"JALR target divergence detected at pc=0x{pc:08x}: "
-                f"targets={[hex(p) for p in lane_next_pcs]}"
-            )
+            if lane_exit:
+                exited[tid] = True
+            else:
+                lane_next_pcs[tid] = next_pc
+                if mode == "g2":
+                    if is_call:
+                        if call_depths[tid] == 0xFF:
+                            raise CallDepthError(f"call_depth overflow at pc=0x{pc:08x} tid={tid}")
+                        call_depths[tid] += 1
+                    elif is_ret:
+                        if call_depths[tid] == 0:
+                            raise CallDepthError(f"call_depth underflow at pc=0x{pc:08x} tid={tid}")
+                        call_depths[tid] -= 1
+
+        # Divergence checks for G1 lockstep mode only
+        if mode == "g1":
+            if opcode == 0x63 and len(set(lane_branch_taken)) > 1:
+                raise DivergenceError(
+                    f"Branch divergence detected at pc=0x{pc:08x}: taken={lane_branch_taken}"
+                )
+            if opcode == 0x67 and len(set(lane_jalr_targets)) > 1:
+                raise DivergenceError(
+                    f"JALR target divergence detected at pc=0x{pc:08x}: "
+                    f"targets={[hex(p) for p in lane_jalr_targets]}"
+                )
 
         # Commit stores in ascending tid order (last-writer-wins)
         for tid, addr, f3, v2 in pending_stores:
@@ -332,9 +407,7 @@ def run_sim(
             elif f3 == 0x2:
                 mem.write_u32(addr, v2, pc, tid)
 
-        if halted:
-            break
-        pc = lane_next_pcs[0]
+        pcs = lane_next_pcs
     else:
         raise RuntimeError(f"Simulation exceeded max_cycles={max_cycles}")
 
@@ -345,19 +418,27 @@ def run_sim(
         dump_path.parent.mkdir(parents=True, exist_ok=True)
         dump_path.write_bytes(mem.dmem)
 
+    if mode == "g2" and total_warp_cycles > 0:
+        util = (total_active_thread_insts / (total_warp_cycles * num_threads)) * 100.0
+        print(
+            f"[Golden G2 Metrics] Total Warp Cycles: {total_warp_cycles}, "
+            f"Total Active Thread Insts: {total_active_thread_insts}, "
+            f"Average SIMD Utilization: {util:.2f}%"
+        )
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="rv-simt Python Golden Model")
     parser.add_argument("elf", type=Path, help="Path to kernel ELF")
-    parser.add_argument("--mode", default="c1", choices=["c1", "g1"], help="Execution mode")
+    parser.add_argument("--mode", default="c1", choices=["c1", "g1", "g2"], help="Execution mode")
     parser.add_argument("--threads", type=int, default=None, help="Number of threads per warp")
     parser.add_argument("--log", type=Path, required=True, help="Output commit log path")
     parser.add_argument("--dump", type=Path, default=None, help="Output DMEM binary dump path")
     parser.add_argument("--max-cycles", type=int, default=100000, help="Max instructions")
     args = parser.parse_args()
 
-    num_threads = args.threads if args.threads is not None else (4 if args.mode == "g1" else 1)
-    run_sim(args.elf, args.log, args.dump, args.max_cycles, num_threads)
+    num_threads = args.threads if args.threads is not None else (4 if args.mode in ("g1", "g2") else 1)
+    run_sim(args.elf, args.log, args.dump, args.max_cycles, num_threads, args.mode)
     return 0
 
 

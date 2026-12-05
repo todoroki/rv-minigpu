@@ -14,8 +14,8 @@
 | **C2** | **Multi-Cycle RV32I** | `valid/ready` メモリI/FとFSM制御を導入し、`00_add_scalar` がGoldenと完全一致 | `[ ] Next` |
 | **C3** | **5-Stage Pipelined CPU** | ハザード検出・フォワーディング・フラッシュを実装し、`00_add_scalar` がGoldenと完全一致 | `[ ] Todo` |
 | **G1** | **SIMD化 (1 Warp × 4レーン)** | 4並列演算、`Zmmul`、`csrr(tid)` を実装し、`01_vecadd` がGoldenと完全一致 | `[x] Done` |
-| **G2** | **分岐発散と再収束** | スレッド別PCと「最大深さ＋最小PC優先」再収束を実装し、`02_relu_div` が完全一致 | `[ ] Next` |
-| **G3** | **1 Warp パイプライン＋高遅延DRAM** | パイプライン＋Scoreboard＋高遅延メモリで `03_mem_stream` が一致（低IPCを実測） | `[ ] Todo` |
+| **G2** | **分岐発散と再収束** | スレッド別PCと「最大深さ＋最小PC優先」再収束を実装し、`02_relu_div` が完全一致 | `[x] Done` |
+| **G3** | **1 Warp パイプライン＋高遅延DRAM** | パイプライン＋Scoreboard＋高遅延メモリで `03_mem_stream` が一致（低IPCを実測） | `[ ] Next` |
 | **G4** | **Multi-Warp ＋ スケジューラ** | 4 Warp化＋RR/GTOスケジューラ＋可視化ツール稼働。`03_mem_stream` で遅延隠蔽を証明 | `[ ] Todo` |
 | **G5** | **Memory Coalescer** | 8レーン化＋Coalescer＋Local Mem実装。`04_coalesce_bench` でストライド差を計測 | `[ ] Todo` |
 | **G6** | **Shared Memory ＋ `BAR.SYNC`** | 8バンクShared Mem（競合ストール）＋バリア実装。`05_matmul_tiled` が完全一致 | `[ ] Todo` |
@@ -74,12 +74,13 @@
 - [x] Python Golden Modelに1 Warp・4レーンモードを追加（OOB・分岐発散検出含む）
 - [x] `sw/kernels/01_vecadd/` を実行し、全4レーンのコミットログとDMEMダンプが一致して `PASS`
 
-#### G2: 分岐発散と再収束
+#### G2: 分岐発散と再収束 — ★完了
 **Goal:** コンパイラ改造なしで `if-else` や `for` ループを含むCカーネルが正しく分岐・合流（再収束）するようにする。
-- [ ] `stages/g1_single_warp/` を `stages/g2_divergence/` にコピー
-- [ ] スレッド別PC、呼び出し深さカウンタ（`x1` 追跡）、Min-PC選択器（アクティブマスク生成）の実装
-- [ ] Python Golden Modelへの分岐発散ロジック反映
-- [ ] `sw/kernels/02_relu_div/`（`if-else`・関数呼び出し含む）で `diff_commits.py` `PASS`
+- [x] `stages/g1_single_warp/` を `stages/g2_divergence/` にコピー
+- [x] 独立モジュール `reconverge.sv`（最大深さ＋最小PC優先）、スレッド別PC、呼び出し深さカウンタ（`x1` 追跡・オーバーフロー/アンダーフロー検出）の実装
+- [x] 非アクティブレーンのレジスタ/DMEM書き込み・読み出し（OOBチェック含む）の完全抑止
+- [x] Python Golden Modelへの分岐発散ロジック・SIMT効率メトリクス反映
+- [x] `sw/kernels/02_relu_div/`（全7パターン・個別 `EXIT` 含む）および回帰テスト（`00_add_scalar`, `00_rv32i_edge`, `01_vecadd`）で `diff_commits.py` `PASS`
 
 #### G3: 1 Warp パイプライン＋高遅延メモリ
 **Goal:** パイプライン化と高遅延DRAM（30〜100サイクル）を導入し、「1 Warpだけではメモリ待ちとRAW依存でストールだらけになる」ことを実測する。

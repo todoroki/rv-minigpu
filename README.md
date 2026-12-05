@@ -54,9 +54,13 @@
 rv-simt/
 ├── README.md                  # 本ドキュメント（プロジェクト概要・全体像）
 ├── TASKS.md                   # プロジェクト進捗管理・各ステージのGoalとタスクシート
-├── docs/                      # 実行計画書・メモリマップ仕様・各段階の解説記事
+├── Dockerfile                 # RISC-V GCC / Verilator / uv 開発コンテナ定義
+├── Makefile                   # ビルド・Golden Model・RTL検証の一括実行
+├── pyproject.toml             # uv Python依存管理 (pyelftools)
+├── docs/                      # 実行計画書・開発ノート・各段階の解説記事
 │   ├── README.md
-│   └── architecture_plan.md
+│   ├── architecture_plan.md
+│   └── dev_notes.md
 ├── sw/                        # 全段階共通のソフトウェア環境（リンカスクリプト・crt0・カーネル群）
 │   └── README.md
 ├── sim_py/                    # Python Golden Model ＋ コミットログ比較ツール
@@ -71,7 +75,16 @@ rv-simt/
 
 ---
 
-## 5. 進捗管理と次のアクション
+## 5. クイックスタート（Docker + uv）
 
-全体のタスク管理・各ステージの完了条件（Goal）は **[TASKS.md](./TASKS.md)** で管理します。  
-まずは最初のマイルストーンである **C1（Single-Cycle RV32I）** の4つの完了条件（SW疎通 → Python Golden Model → C1 RTL → `diff_commits.py` による完全一致）の達成から着手します。
+```bash
+# 1. 開発イメージのビルド（初回のみ）
+make docker-build
+
+# 2. コンテナ内で全テスト（C1 + G1 + G2）を実行
+docker run --rm -u $(id -u):$(id -g) \
+  -e UV_CACHE_DIR=/tmp/uv-cache -e UV_PROJECT_ENVIRONMENT=/tmp/venv \
+  -v $(pwd):/work -w /work rv-simt-env:latest make all
+```
+
+全体の進捗管理・各ステージの完了条件（Goal）は **[TASKS.md](./TASKS.md)** で管理しています（現在は **C1・G1・G2 完了**、次は C2 または G3）。

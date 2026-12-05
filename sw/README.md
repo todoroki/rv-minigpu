@@ -36,20 +36,22 @@ sw/
 
 ---
 
-## ビルド方法（想定コマンド）
+## ビルド方法
 
-C1〜C3（`RV32I`）および G1以降（`RV32I + Zmmul`）で以下のように標準GCCを呼び出します。
+C1〜C3（`RV32I`）および G1以降（`RV32I + Zmmul + Zicsr`）で以下のように標準GCCを呼び出します（`Makefile` 内で自動実行されます）。
 
 ```bash
 # C1〜C3 (純粋なRV32I)
-riscv32-unknown-elf-gcc -march=rv32i -mabi=ilp32 -O2 -mno-save-restore \
-  -nostdlib -T sw/common/link.ld sw/common/crt0.S sw/kernels/00_add_scalar/main.c \
-  -o build/00_add_scalar.elf
+riscv64-unknown-elf-gcc -march=rv32i -mabi=ilp32 -O2 -mno-save-restore -mno-relax \
+  -fno-builtin -ffreestanding -nostdlib -Isw/common \
+  -T sw/common/link.ld sw/common/crt0.S sw/kernels/00_add_scalar/main.c \
+  -o build/c1_00_add_scalar.elf
 
-# G1以降 (Zmmul有効化)
-riscv32-unknown-elf-gcc -march=rv32i_zmmul -mabi=ilp32 -O2 -mno-save-restore \
-  -nostdlib -T sw/common/link.ld sw/common/crt0.S sw/kernels/01_vecadd/main.c \
-  -o build/01_vecadd.elf
+# G1以降 (Zmmul + Zicsr + GPU_SIMT有効化)
+riscv64-unknown-elf-gcc -march=rv32i_zmmul_zicsr -mabi=ilp32 -O2 -mno-save-restore -mno-relax \
+  -fno-builtin -ffreestanding -nostdlib -DGPU_SIMT -Isw/common \
+  -T sw/common/link.ld sw/common/crt0.S sw/kernels/01_vecadd/main.c \
+  -o build/g1_01_vecadd.elf
 ```
 
-※ `-mno-save-restore` により、関数プロローグ/エピローグでのライブラリヘルパ呼び出しを抑止し、生成コードを素直に保ちます。
+※ `-mno-save-restore`、`-mno-relax`、`-fno-builtin`、`-ffreestanding` により、未初期化の `gp` 参照や暗黙のライブラリヘルパ呼び出しを防ぎます。

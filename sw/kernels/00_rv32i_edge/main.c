@@ -65,5 +65,15 @@ int main(void) {
     asm volatile("auipc %0, 0" : "=r"(pc_val));
     gOut[12] = (int32_t)(pc_val & 0xFFFF0000u); // 0x00000000
 
+    /* Explicit LB / LH / SH coverage (prevent GCC from lowering lb/lh to lbu+slli+srai) */
+    int32_t lb_val, lh_val;
+    uint16_t sh_val = 0xBEEFu;
+    asm volatile("lb %0, 0(%1)" : "=r"(lb_val) : "r"(gBytes) : "memory");
+    asm volatile("lh %0, 0(%1)" : "=r"(lh_val) : "r"(gHalfs) : "memory");
+    asm volatile("sh %0, 2(%1)" :: "r"(sh_val), "r"(gHalfs) : "memory");
+    gOut[13] = lb_val;          // -128 (0xFFFFFF80)
+    gOut[14] = lh_val;          // -32767 (0xFFFF8001)
+    gOut[15] = (int32_t)gHalfs[1]; // 0x0000BEEF
+
     return 0;
 }

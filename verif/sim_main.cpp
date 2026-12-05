@@ -1,87 +1,13 @@
-#include <elf.h>
 #include <verilated.h>
 #include "Vtop.h"
+#include "sim_common.hpp"
 
 #include <cstdint>
 #include <cstdio>
-#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <string>
 #include <vector>
-
-namespace {
-
-constexpr uint32_t kImemBase = 0x00000000u;
-constexpr uint32_t kImemSize = 64u * 1024u;
-constexpr uint32_t kDmemBase = 0x80000000u;
-constexpr uint32_t kDmemSize = 64u * 1024u;
-
-uint32_t read_u32_le(const std::vector<uint8_t>& mem, uint32_t off) {
-    return static_cast<uint32_t>(mem[off]) |
-           (static_cast<uint32_t>(mem[off + 1]) << 8) |
-           (static_cast<uint32_t>(mem[off + 2]) << 16) |
-           (static_cast<uint32_t>(mem[off + 3]) << 24);
-}
-
-bool load_elf(const std::string& path,
-              std::vector<uint8_t>& imem,
-              std::vector<uint8_t>& dmem) {
-    std::ifstream ifs(path, std::ios::binary | std::ios::ate);
-    if (!ifs) {
-        std::cerr << "Failed to open ELF: " << path << "\n";
-        return false;
-    }
-    std::streamsize size = ifs.tellg();
-    ifs.seekg(0, std::ios::beg);
-    std::vector<uint8_t> buf(static_cast<size_t>(size));
-    if (!ifs.read(reinterpret_cast<char*>(buf.data()), size)) {
-        std::cerr << "Failed to read ELF: " << path << "\n";
-        return false;
-    }
-
-    if (buf.size() < sizeof(Elf32_Ehdr)) {
-        std::cerr << "ELF too small\n";
-        return false;
-    }
-    const auto* ehdr = reinterpret_cast<const Elf32_Ehdr*>(buf.data());
-    if (std::memcmp(ehdr->e_ident, ELFMAG, SELFMAG) != 0 ||
-        ehdr->e_ident[EI_CLASS] != ELFCLASS32) {
-        std::cerr << "Not a valid ELF32 file\n";
-        return false;
-    }
-
-    for (uint16_t i = 0; i < ehdr->e_phnum; ++i) {
-        const size_t off = ehdr->e_phoff + static_cast<size_t>(i) * ehdr->e_phentsize;
-        const auto* ph = reinterpret_cast<const Elf32_Phdr*>(buf.data() + off);
-        if (ph->p_type != PT_LOAD || ph->p_memsz == 0) {
-            continue;
-        }
-
-        uint8_t* dst = nullptr;
-        uint32_t dst_off = 0;
-        if (ph->p_vaddr >= kImemBase && ph->p_vaddr + ph->p_memsz <= kImemBase + kImemSize) {
-            dst = imem.data();
-            dst_off = ph->p_vaddr - kImemBase;
-        } else if (ph->p_vaddr >= kDmemBase && ph->p_vaddr + ph->p_memsz <= kDmemBase + kDmemSize) {
-            dst = dmem.data();
-            dst_off = ph->p_vaddr - kDmemBase;
-        } else {
-            std::cerr << "PT_LOAD out of bounds: vaddr=0x" << std::hex << ph->p_vaddr << "\n";
-            return false;
-        }
-
-        if (ph->p_filesz > 0) {
-            std::memcpy(dst + dst_off, buf.data() + ph->p_offset, ph->p_filesz);
-        }
-        if (ph->p_memsz > ph->p_filesz) {
-            std::memset(dst + dst_off + ph->p_filesz, 0, ph->p_memsz - ph->p_filesz);
-        }
-    }
-    return true;
-}
-
-} // namespace
 
 int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
@@ -105,13 +31,13 @@ int main(int argc, char** argv) {
     }
 
     if (elf_path.empty()) {
-        std::cerr << "Usage: sim_c1 <elf> [--log rtl.log] [--dump rtl_mem.bin]\n";
+        std::cerr << "Usage: Vtop_c1 <elf> [--log rtl.log] [--dump rtl_mem.bin]\n";
         return 1;
     }
 
-    std::vector<uint8_t> imem(kImemSize, 0);
-    std::vector<uint8_t> dmem(kDmemSize, 0);
-    if (!load_elf(elf_path, imem, dmem)) {
+    std::vector<uint8_t> imem(sim_common::kImemSize, 0);
+    std::vector<uint8_t> dmem(sim_common::kDmemSize, 0);
+    if (!sim_common::load_elf32(elf_path, imem, dmem)) {
         return 1;
     }
 
@@ -139,21 +65,34 @@ int main(int argc, char** argv) {
         top->clk = 0;
         top->eval();
 
-        // Combinational IMEM read
+        // Combinational IMEM read with OOB check
         uint32_t iaddr = top->imem_addr;
-        if (iaddr + 4 <= kImemSize) {
-            top->imem_rdata = read_u32_le(imem, iaddr);
-        } else {
-            top->imem_rdata = 0;
+        if (iaddr + 4 > sim_common::kImemSize) {
+            std::cerr << "[ERROR] IMEM out-of-bounds fetch: addr=0x"
+                      << std::hex << iaddr << std::dec << " cycle=" << cyc << "\n";
+            std::fclose(log_fp);
+            delete top;
+            return 1;
         }
+        top->imem_rdata = sim_common::read_u32_le(imem, iaddr);
         top->eval();
 
-        // Combinational DMEM read
+        uint32_t opcode = top->commit_inst & 0x7Fu;
+        bool is_mem_inst = (opcode == 0x03u || opcode == 0x23u);
+
+        // Combinational DMEM read with OOB check
         uint32_t daddr = top->dmem_addr;
-        if (daddr >= kDmemBase && (daddr - kDmemBase) + 4 <= kDmemSize) {
-            top->dmem_rdata = read_u32_le(dmem, daddr - kDmemBase);
-        } else if (daddr + 4 <= kImemSize) {
-            top->dmem_rdata = read_u32_le(imem, daddr);
+        if (is_mem_inst) {
+            uint32_t rval = 0;
+            if (!sim_common::read_word_checked(daddr, imem, dmem, rval)) {
+                std::cerr << "[ERROR] DMEM out-of-bounds access: addr=0x"
+                          << std::hex << daddr << " pc=0x" << top->commit_pc
+                          << std::dec << "\n";
+                std::fclose(log_fp);
+                delete top;
+                return 1;
+            }
+            top->dmem_rdata = rval;
         } else {
             top->dmem_rdata = 0;
         }
@@ -177,17 +116,16 @@ int main(int argc, char** argv) {
             break;
         }
 
-        // Synchronous DMEM write on posedge clk
+        // Synchronous DMEM write with OOB check
         if (top->dmem_wstrb != 0) {
-            if (daddr >= kDmemBase && (daddr - kDmemBase) + 4 <= kDmemSize) {
-                uint32_t off = daddr - kDmemBase;
-                uint32_t wdata = top->dmem_wdata;
-                uint8_t wstrb = top->dmem_wstrb;
-                for (int b = 0; b < 4; ++b) {
-                    if (wstrb & (1 << b)) {
-                        dmem[off + b] = static_cast<uint8_t>((wdata >> (8 * b)) & 0xFF);
-                    }
-                }
+            if (!sim_common::write_word_strb_checked(
+                    top->dmem_addr, top->dmem_wstrb, top->dmem_wdata, dmem)) {
+                std::cerr << "[ERROR] DMEM out-of-bounds write: addr=0x"
+                          << std::hex << top->dmem_addr
+                          << " pc=0x" << top->commit_pc << std::dec << "\n";
+                std::fclose(log_fp);
+                delete top;
+                return 1;
             }
         }
 

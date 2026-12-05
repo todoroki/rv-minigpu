@@ -24,13 +24,22 @@ G1_RTL       := stages/g1_single_warp/rtl/fetch.sv \
                 stages/g1_single_warp/rtl/writeback.sv \
                 stages/g1_single_warp/rtl/top.sv
 
+G2_RTL       := stages/g2_divergence/rtl/reconverge.sv \
+                stages/g2_divergence/rtl/fetch.sv \
+                stages/g2_divergence/rtl/decode.sv \
+                stages/g2_divergence/rtl/execute.sv \
+                stages/g2_divergence/rtl/lsu.sv \
+                stages/g2_divergence/rtl/writeback.sv \
+                stages/g2_divergence/rtl/top.sv
+
 C1_KERNELS   := 00_add_scalar 00_rv32i_edge
-G1_KERNELS   := 01_vecadd
+G1_KERNELS   := 00_add_scalar 00_rv32i_edge 01_vecadd
+G2_KERNELS   := 00_add_scalar 00_rv32i_edge 01_vecadd 02_relu_div
 
 .SECONDARY:
-.PHONY: all docker-build c1 g1 clean
+.PHONY: all docker-build c1 g1 g2 clean
 
-all: c1 g1
+all: c1 g1 g2
 
 docker-build:
 	docker build -t $(DOCKER_IMAGE) .
@@ -44,7 +53,7 @@ $(BUILD_DIR)/c1_%.elf: sw/common/link.ld sw/common/crt0.S sw/common/tiny_gpu.h s
 $(BUILD_DIR)/c1_%_golden.log $(BUILD_DIR)/c1_%_golden_mem.bin: $(BUILD_DIR)/c1_%.elf sim_py/golden_sim.py
 	uv run python3 sim_py/golden_sim.py $< --mode=c1 --log=$(BUILD_DIR)/c1_$*_golden.log --dump=$(BUILD_DIR)/c1_$*_golden_mem.bin
 
-$(BUILD_DIR)/Vtop_c1: $(C1_RTL) verif/sim_main.cpp
+$(BUILD_DIR)/Vtop_c1: $(C1_RTL) verif/sim_main.cpp verif/sim_common.hpp
 	@mkdir -p $(BUILD_DIR)/obj_dir_c1
 	verilator -Wall --cc --exe --build -j 0 \
 		--Mdir $(BUILD_DIR)/obj_dir_c1 \
@@ -90,6 +99,43 @@ g1_test_%: $(BUILD_DIR)/g1_%_golden.log $(BUILD_DIR)/g1_%_rtl.log
 		--dump-rtl $(BUILD_DIR)/g1_$*_rtl_mem.bin
 
 g1: $(addprefix g1_test_,$(G1_KERNELS))
+
+# --- G2: Divergent SIMT (Hardware Reconvergence) ---
+CFLAGS_G2    ?= $(CFLAGS_G1) -fno-reorder-blocks -fno-thread-jumps
+
+.PHONY: $(BUILD_DIR)/g2.flags.check
+$(BUILD_DIR)/g2.flags: $(BUILD_DIR)/g2.flags.check
+	@true
+$(BUILD_DIR)/g2.flags.check:
+	@mkdir -p $(BUILD_DIR)
+	@echo "$(CFLAGS_G2)" | cmp -s - $(BUILD_DIR)/g2.flags || echo "$(CFLAGS_G2)" > $(BUILD_DIR)/g2.flags
+
+$(BUILD_DIR)/g2_%.elf: sw/common/link.ld sw/common/crt0.S sw/common/tiny_gpu.h sw/kernels/%/main.c $(BUILD_DIR)/g2.flags
+	@mkdir -p $(BUILD_DIR)
+	$(CC) $(CFLAGS_G2) $(INCLUDES) -T sw/common/link.ld sw/common/crt0.S sw/kernels/$*/main.c -o $@
+	$(OBJDUMP) -d $@ > $(BUILD_DIR)/g2_$*.dis
+
+$(BUILD_DIR)/g2_%_golden.log $(BUILD_DIR)/g2_%_golden_mem.bin: $(BUILD_DIR)/g2_%.elf sim_py/golden_sim.py
+	uv run python3 sim_py/golden_sim.py $< --mode=g2 --threads=4 --log=$(BUILD_DIR)/g2_$*_golden.log --dump=$(BUILD_DIR)/g2_$*_golden_mem.bin
+
+$(BUILD_DIR)/Vtop_g2: $(G2_RTL) verif/sim_main_g2.cpp verif/sim_common.hpp
+	@mkdir -p $(BUILD_DIR)/obj_dir_g2
+	verilator -Wall --cc --exe --build -j 0 \
+		--Mdir $(BUILD_DIR)/obj_dir_g2 \
+		--top-module top \
+		-o $(abspath $(BUILD_DIR))/Vtop_g2 \
+		$(G2_RTL) $(abspath verif/sim_main_g2.cpp)
+
+$(BUILD_DIR)/g2_%_rtl.log $(BUILD_DIR)/g2_%_rtl_mem.bin: $(BUILD_DIR)/Vtop_g2 $(BUILD_DIR)/g2_%.elf
+	$(BUILD_DIR)/Vtop_g2 $(BUILD_DIR)/g2_$*.elf --log $(BUILD_DIR)/g2_$*_rtl.log --dump $(BUILD_DIR)/g2_$*_rtl_mem.bin
+
+g2_test_%: $(BUILD_DIR)/g2_%_golden.log $(BUILD_DIR)/g2_%_rtl.log
+	@echo "=== Verifying G2: $* ==="
+	uv run python3 sim_py/diff_commits.py $(BUILD_DIR)/g2_$*_golden.log $(BUILD_DIR)/g2_$*_rtl.log \
+		--dump-golden $(BUILD_DIR)/g2_$*_golden_mem.bin \
+		--dump-rtl $(BUILD_DIR)/g2_$*_rtl_mem.bin
+
+g2: $(addprefix g2_test_,$(G2_KERNELS))
 
 clean:
 	rm -rf $(BUILD_DIR)
