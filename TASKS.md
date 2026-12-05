@@ -15,8 +15,8 @@
 | **C3** | **5-Stage Pipelined CPU** | ハザード検出・フォワーディング・フラッシュを実装し、`00_add_scalar` がGoldenと完全一致 | `[ ] Todo` |
 | **G1** | **SIMD化 (1 Warp × 4レーン)** | 4並列演算、`Zmmul`、`csrr(tid)` を実装し、`01_vecadd` がGoldenと完全一致 | `[x] Done` |
 | **G2** | **分岐発散と再収束** | スレッド別PCと「最大深さ＋最小PC優先」再収束を実装し、`02_relu_div` が完全一致 | `[x] Done` |
-| **G3** | **1 Warp パイプライン＋高遅延DRAM** | パイプライン＋Scoreboard＋高遅延メモリで `03_mem_stream` が一致（低IPCを実測） | `[ ] Next` |
-| **G4** | **Multi-Warp ＋ スケジューラ** | 4 Warp化＋RR/GTOスケジューラ＋可視化ツール稼働。`03_mem_stream` で遅延隠蔽を証明 | `[ ] Todo` |
+| **G3** | **1 Warp パイプライン＋高遅延DRAM** | パイプライン＋Scoreboard＋高遅延メモリで `03_mem_stream` が一致（低IPCを実測） | `[x] Done` |
+| **G4** | **Multi-Warp ＋ スケジューラ** | 4 Warp化＋RR/GTOスケジューラ＋可視化ツール稼働。`03_mem_stream` で遅延隠蔽を証明 | `[ ] Next` |
 | **G5** | **Memory Coalescer** | 8レーン化＋Coalescer＋Local Mem実装。`04_coalesce_bench` でストライド差を計測 | `[ ] Todo` |
 | **G6** | **Shared Memory ＋ `BAR.SYNC`** | 8バンクShared Mem（競合ストール）＋バリア実装。`05_matmul_tiled` が完全一致 | `[ ] Todo` |
 | **G7** | **L1キャッシュ ＋ MSHR ＋ 性能カウンタ** | 簡易L1D＋最小MSHR＋性能カウンタ実装。`05_matmul_tiled` で研究用ベンチマーク完成 | `[ ] Todo` |
@@ -82,12 +82,13 @@
 - [x] Python Golden Modelへの分岐発散ロジック・SIMT効率メトリクス反映
 - [x] `sw/kernels/02_relu_div/`（全7パターン・個別 `EXIT` 含む）および回帰テスト（`00_add_scalar`, `00_rv32i_edge`, `01_vecadd`）で `diff_commits.py` `PASS`
 
-#### G3: 1 Warp パイプライン＋高遅延メモリ
+#### G3: 1 Warp パイプライン＋高遅延メモリ — ★完了
 **Goal:** パイプライン化と高遅延DRAM（30〜100サイクル）を導入し、「1 Warpだけではメモリ待ちとRAW依存でストールだらけになる」ことを実測する。
-- [ ] `stages/g2_divergence/` を `stages/g3_warp_pipeline/` にコピー
-- [ ] パイプラインレジスタ＋Scoreboard（フォワーディングなし）実装
-- [ ] 高遅延DRAMモデルの接続と `sw/kernels/03_mem_stream/` での検証 `PASS`
-- [ ] 1 Warp時のIPC・ストール率の記録（G4との比較ベースライン）
+- [x] `stages/g2_divergence/` を `stages/g3_warp_pipeline/` にコピー
+- [x] GPU型 Split-Execution パイプライン（EX + LSU分離）＋ `scoreboard.sv`（フォワーディングなし）実装
+- [x] タグ付き `valid/ready` 高遅延DRAMモデルの接続と `issue_seq` 整列検証（`mem-latency = 1 / 30 / 100`）
+- [x] `sw/kernels/03_mem_stream/` および回帰4カーネルで `diff_commits.py` `PASS`
+- [x] 1 Warp時のIPC・6状態ストール内訳を記録（`lat=100` で Warp IPC `0.045`、メモリ待ち `93.0%` を実測）
 
 #### G4: Multi-Warp ＋ スケジューラ ★教材最大の山場
 **Goal:** 4 Warp化とWarp Schedulerにより、フォワーディングもキャッシュも無しでメモリ遅延・データ依存が隠蔽されることを証明する。

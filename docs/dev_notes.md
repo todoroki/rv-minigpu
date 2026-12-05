@@ -85,3 +85,22 @@
 ### 3. GCC最適化フラグと Min-PC 再収束効率の劇的な差（`02_relu_div` 実測）
 - **背景:** Min-PC 再収束は「合流地点が元の構造どおり後ろ（高アドレス）にまとまっていること」を前提としている。`-O2` のブロック並べ替え（`-freorder-blocks`）やジャンプスレッディング（`-fthread-jumps`）が効くと、else 側ブロックが `ret` より後ろに飛ばされ、最小 PC 優先の選択で先に進んだスレッドが最後まで走り切ってしまい、途中で再収束（`1111`）しなくなる。
 - **結論:** ハードウェア自律再収束（Min-PC方式）では、`-fno-reorder-blocks -fno-thread-jumps` を `CFLAGS_G2` のデフォルトに採用した。これにより各分岐後に `1111` へ正しく再収束し、SIMD利用率も大幅に向上する。
+
+---
+
+## G3（1 Warp パイプライン ＋ Scoreboard ＋ 高遅延DRAM）構築時の記録
+
+### 1. Split-Execution と `ex_fire` 一元ゲート
+- **設計:** CPU的な一直線パイプラインではなく、Issue の後ろで固定1サイクルの `EX` パイプと可変高遅延の `LSU` パイプに分離した。これにより、Load 待ち中でも依存関係のない後続 ALU 命令が先行完了（Out-of-Order Completion）できる。
+- **注意点:** LSU Load 応答と EX 側（`rd_we && rd != 0`）が単一WBポートで衝突した際、`ex_wb_stall` で EX 段を保持する。このとき `ex_fire = ex_valid && !ex_wb_stall` で WB書込・Scoreboard解除・`fetch` への制御解決・`ex_commit_valid` のすべてを一元ゲートすることで、2重コミットや2重 `call_depth` 更新を防いだ。
+
+### 2. DRAMモデルの Store 適用タイミングとクロック同期
+- **仕様統一:** `sim_main_g3.cpp` の高遅延DRAMモデルでは、Request 受理時（`mem_req_valid && mem_req_ready`）に `mem_req_mask` で OOB チェックを行ってキューへ投入し、**`latency` サイクル後の Response 返却タイミング（応答時）に Store を `dmem` へ適用（`tid` 昇順最後勝ち）** する設計に統一した。
+- **UNOPTFLAT 防止:** `lsu.sv` の `mem_req_valid` は FF 出力からドライブし、DRAM 側の `mem_resp_valid` も `--mem-latency 1` を含め必ずクロック立ち上がり経由で次サイクル以降に返すことで組合せループを排除した。
+
+### 3. Out-of-Order 完了と `issue_seq` によるコミットログ照合
+- Load 待ち中の ALU 追い越し完了により WB 順はインオーダと異なるが、Issue 時に単調増加の `issue_seq` を付与し、`sim_main_g3.cpp` で `ex_commit` / `lsu_commit` の2口から `issue_seq` 昇順に整列して `rtl.log` を書き出すことで、無改造の `golden_sim.py` / `diff_commits.py` と 100% 完全一致検証を両立できた。
+
+### 4. G4に向けた設計知見：LSU「同時1件」制限の解消が必須
+- **実測から見えた構造:** `03_mem_stream`（`mem_latency=100`）のストール内訳は `STALL_LSU` 62.0%・`STALL_RAW_MEM` 31.0% であり、ボトルネックは「RAW待ち」だけでなく「LSUが1件の処理中で次のLoad/Storeを出せない（メモリアクセスの直列化）」点にある。
+- **G4での方針:** G3のまま 4 Warp を載せると全 Warp のメモリアクセスが単一LSUで直列化されてしまい、マルチWarpによる遅延隠蔽の効果が出ない。G4では **`mem_req_tag = wid` を活かして Warp ごとに同時に複数トランザクションを捌けるLSU**（さらに可能であれば Store の posted write 化）へ拡張する必要がある。
