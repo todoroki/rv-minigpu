@@ -55,12 +55,12 @@
 - [x] 5状態FSM（IF / ID / EX / MEM / WB）の実装
 - [x] 可変遅延（`1 / 30`）およびランダムウェイト・バックプレッシャ（`--random-wait --seed 42`）で `00_add_scalar`, `00_rv32i_edge`, `03_mem_stream` 全PASS
 
-#### C3: 5-Stage Pipelined CPU
-**Goal:** GPU（G4）との対比対象となる「古典的5段パイプラインCPU」を完成させ、CPUがハザード対策に払うハードウェアコストを体感する。
-- [ ] `stages/c3_pipelined_cpu/` の作成（IF/ID/EX/MEM/WB パイプラインレジスタ）
-- [ ] データハザード検出ユニット（Load-use ストール）とフォワーディングパスの実装
-- [ ] 分岐予測（Not-taken仮定）とミス時フラッシュの実装
-- [ ] `00_add_scalar`（分岐・データ依存含む）で `diff_commits.py` `PASS` ＋ IPC計測
+#### C3: 5-Stage Pipelined CPU — ★完了
+**Goal:** GPU（G4）との対比対象となる「古典的5段パイプラインCPU」を完成させ、CPUがハザード対策に払うハードウェアコストと高遅延メモリでの限界を体感する。
+- [x] `stages/c3_pipelined_cpu/` の作成（IF/ID/EX/MEM/WB パイプラインレジスタ＋C2部品流用）
+- [x] データハザード検出ユニット（Load-use ストール）とフォワーディングパス（EX/MEM, MEM/WB, WB→ID, Store `rs2`, JALRターゲット）の実装
+- [x] 分岐予測（Not-taken仮定）とミス時2命令フラッシュ・`exit_in_pipe` ドレインの実装
+- [x] `00_add_scalar`, `00_rv32i_edge`, `00_pipe_hazard`, `03_mem_stream`（`dmem=1/30/100`, `random-wait`）で `diff_commits.py` `PASS` ＋ C1/C2/C3・G3比較計測
 
 ---
 
