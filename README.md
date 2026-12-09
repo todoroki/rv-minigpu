@@ -81,10 +81,10 @@ rv-simt/
 # 1. 開発イメージのビルド（初回のみ）
 make docker-build
 
-# 2. コンテナ内で全テスト（C1 + G1 + G2 + G3）を実行
+# 2. コンテナ内で全テスト（C1 + C2 + C3 + G1 + G2 + G3）を実行
 docker run --rm -u $(id -u):$(id -g) \
   -e UV_CACHE_DIR=/tmp/uv-cache -e UV_PROJECT_ENVIRONMENT=/tmp/venv \
   -v $(pwd):/work -w /work rv-simt-env:latest make all
 ```
 
-全体の進捗管理・各ステージの完了条件（Goal）は **[TASKS.md](./TASKS.md)** で管理しています（現在は **C1・G1・G2・G3 完了**、次は C2 または G4）。
+全体の進捗管理・各ステージの完了条件（Goal）は **[TASKS.md](./TASKS.md)** で管理しています（現在は **CPU編 C1〜C3 ＋ GPU基礎 G1〜G3 完了**、次は **G4: Multi-Warp ＋ スケジューラ**）。

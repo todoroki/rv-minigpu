@@ -11,8 +11,8 @@
 | :--- | :--- | :--- | :--- |
 | **Doc** | **プロジェクト基盤・設計固定** | 方針確定、ディレクトリ構成・各README・タスクシート整備 | `[x] Done` |
 | **C1** | **Single-Cycle RV32I** | `00_add_scalar` のELF生成、Python Golden ModelとC1 RTLのコミットログ・メモリダンプ完全一致 | `[x] Done` |
-| **C2** | **Multi-Cycle RV32I** | `valid/ready` メモリI/FとFSM制御を導入し、`00_add_scalar` がGoldenと完全一致 | `[ ] Next` |
-| **C3** | **5-Stage Pipelined CPU** | ハザード検出・フォワーディング・フラッシュを実装し、`00_add_scalar` がGoldenと完全一致 | `[ ] Todo` |
+| **C2** | **Multi-Cycle RV32I** | `valid/ready` メモリI/FとFSM制御を導入し、`00_add_scalar` 等3カーネルがGoldenと完全一致 | `[x] Done` |
+| **C3** | **5-Stage Pipelined CPU** | ハザード検出・フォワーディング・フラッシュを実装し、`00_pipe_hazard` 等4カーネルが完全一致 | `[x] Done` |
 | **G1** | **SIMD化 (1 Warp × 4レーン)** | 4並列演算、`Zmmul`、`csrr(tid)` を実装し、`01_vecadd` がGoldenと完全一致 | `[x] Done` |
 | **G2** | **分岐発散と再収束** | スレッド別PCと「最大深さ＋最小PC優先」再収束を実装し、`02_relu_div` が完全一致 | `[x] Done` |
 | **G3** | **1 Warp パイプライン＋高遅延DRAM** | パイプライン＋Scoreboard＋高遅延メモリで `03_mem_stream` が一致（低IPCを実測） | `[x] Done` |
@@ -48,12 +48,12 @@
 
 ### Phase 1: CPU進化ライン（C2 〜 C3）
 
-#### C2: Multi-Cycle RV32I
+#### C2: Multi-Cycle RV32I — ★完了
 **Goal:** メモリの `valid/ready` ハンドシェイクとFSM制御を導入し、「命令を複数サイクルに分けて実行し、メモリ応答を待つ」仕組みを確立する。
-- [ ] `stages/c1_single_cycle/` を `stages/c2_multi_cycle/` にコピー
-- [ ] 命令フェッチ・データメモリアクセスに `valid/ready` ハンドシェイクを追加
-- [ ] FSM（IF / ID / EX / MEM / WB）の実装
-- [ ] 擬似的な可変遅延メモリモデル（例：1〜5サイクル遅延）での `00_add_scalar` 検証 `PASS`
+- [x] `stages/c1_single_cycle/` をベースに `stages/c2_multi_cycle/` を構築（C3へ直結する `decode`/`regfile`/`execute`/`lsu`/`control_fsm` 分割）
+- [x] ハーバード分離型の命令フェッチ・データメモリアクセスに `valid/ready` ハンドシェイク（FF出力ドライブ）を導入
+- [x] 5状態FSM（IF / ID / EX / MEM / WB）の実装
+- [x] 可変遅延（`1 / 30`）およびランダムウェイト・バックプレッシャ（`--random-wait --seed 42`）で `00_add_scalar`, `00_rv32i_edge`, `03_mem_stream` 全PASS
 
 #### C3: 5-Stage Pipelined CPU
 **Goal:** GPU（G4）との対比対象となる「古典的5段パイプラインCPU」を完成させ、CPUがハザード対策に払うハードウェアコストを体感する。

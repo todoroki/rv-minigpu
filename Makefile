@@ -18,6 +18,21 @@ C1_RTL       := stages/c1_single_cycle/rtl/fetch.sv \
                 stages/c1_single_cycle/rtl/writeback.sv \
                 stages/c1_single_cycle/rtl/top.sv
 
+C2_RTL       := stages/c2_multi_cycle/rtl/decode.sv \
+                stages/c2_multi_cycle/rtl/regfile.sv \
+                stages/c2_multi_cycle/rtl/execute.sv \
+                stages/c2_multi_cycle/rtl/lsu.sv \
+                stages/c2_multi_cycle/rtl/control_fsm.sv \
+                stages/c2_multi_cycle/rtl/top.sv
+
+C3_RTL       := stages/c3_pipelined_cpu/rtl/decode.sv \
+                stages/c3_pipelined_cpu/rtl/regfile.sv \
+                stages/c3_pipelined_cpu/rtl/execute.sv \
+                stages/c3_pipelined_cpu/rtl/lsu.sv \
+                stages/c3_pipelined_cpu/rtl/forwarding.sv \
+                stages/c3_pipelined_cpu/rtl/hazard.sv \
+                stages/c3_pipelined_cpu/rtl/top.sv
+
 G1_RTL       := stages/g1_single_warp/rtl/fetch.sv \
                 stages/g1_single_warp/rtl/decode.sv \
                 stages/g1_single_warp/rtl/execute.sv \
@@ -42,15 +57,17 @@ G3_RTL       := stages/g3_warp_pipeline/rtl/reconverge.sv \
                 stages/g3_warp_pipeline/rtl/writeback.sv \
                 stages/g3_warp_pipeline/rtl/top.sv
 
-C1_KERNELS   := 00_add_scalar 00_rv32i_edge
+C1_KERNELS   := 00_add_scalar 00_rv32i_edge 00_pipe_hazard
+C2_KERNELS   := 00_add_scalar 00_rv32i_edge 00_pipe_hazard 03_mem_stream
+C3_KERNELS   := 00_add_scalar 00_rv32i_edge 00_pipe_hazard 03_mem_stream
 G1_KERNELS   := 00_add_scalar 00_rv32i_edge 01_vecadd
 G2_KERNELS   := 00_add_scalar 00_rv32i_edge 01_vecadd 02_relu_div
 G3_KERNELS   := 00_add_scalar 00_rv32i_edge 01_vecadd 02_relu_div 03_mem_stream
 
 .SECONDARY:
-.PHONY: all docker-build c1 g1 g2 g3 clean
+.PHONY: all docker-build c1 c2 c3 g1 g2 g3 clean
 
-all: c1 g1 g2 g3
+all: c1 c2 c3 g1 g2 g3
 
 docker-build:
 	docker build -t $(DOCKER_IMAGE) .
@@ -82,6 +99,77 @@ c1_test_%: $(BUILD_DIR)/c1_%_golden.log $(BUILD_DIR)/c1_%_rtl.log
 		--dump-rtl $(BUILD_DIR)/c1_$*_rtl_mem.bin
 
 c1: $(addprefix c1_test_,$(C1_KERNELS))
+
+# --- C2: Multi-Cycle RV32I + valid/ready Memory I/F ---
+$(BUILD_DIR)/c2_%.elf: sw/common/link.ld sw/common/crt0.S sw/common/tiny_gpu.h sw/kernels/%/main.c
+	@mkdir -p $(BUILD_DIR)
+	$(CC) $(CFLAGS_C1) $(INCLUDES) -T sw/common/link.ld sw/common/crt0.S sw/kernels/$*/main.c -o $@
+	$(OBJDUMP) -d $@ > $(BUILD_DIR)/c2_$*.dis
+
+$(BUILD_DIR)/c2_%_golden.log $(BUILD_DIR)/c2_%_golden_mem.bin: $(BUILD_DIR)/c2_%.elf sim_py/golden_sim.py
+	uv run python3 sim_py/golden_sim.py $< --mode=c1 --log=$(BUILD_DIR)/c2_$*_golden.log --dump=$(BUILD_DIR)/c2_$*_golden_mem.bin
+
+$(BUILD_DIR)/Vtop_c2: $(C2_RTL) verif/sim_main_c2.cpp verif/sim_common.hpp
+	@mkdir -p $(BUILD_DIR)/obj_dir_c2
+	verilator -Wall --cc --exe --build -j 0 \
+		--Mdir $(BUILD_DIR)/obj_dir_c2 \
+		--top-module top \
+		-o $(abspath $(BUILD_DIR))/Vtop_c2 \
+		$(C2_RTL) $(abspath verif/sim_main_c2.cpp)
+
+c2_test_%: $(BUILD_DIR)/c2_%_golden.log $(BUILD_DIR)/Vtop_c2 $(BUILD_DIR)/c2_%.elf
+	@echo "=== Verifying C2 (imem=1, dmem=1): $* ==="
+	$(BUILD_DIR)/Vtop_c2 $(BUILD_DIR)/c2_$*.elf --imem-latency 1 --dmem-latency 1 --log $(BUILD_DIR)/c2_$*_lat1_rtl.log --dump $(BUILD_DIR)/c2_$*_lat1_rtl_mem.bin
+	uv run python3 sim_py/diff_commits.py $(BUILD_DIR)/c2_$*_golden.log $(BUILD_DIR)/c2_$*_lat1_rtl.log \
+		--dump-golden $(BUILD_DIR)/c2_$*_golden_mem.bin \
+		--dump-rtl $(BUILD_DIR)/c2_$*_lat1_rtl_mem.bin
+	@echo "=== Verifying C2 (imem=1, dmem=30): $* ==="
+	$(BUILD_DIR)/Vtop_c2 $(BUILD_DIR)/c2_$*.elf --imem-latency 1 --dmem-latency 30 --log $(BUILD_DIR)/c2_$*_lat30_rtl.log --dump $(BUILD_DIR)/c2_$*_lat30_rtl_mem.bin
+	uv run python3 sim_py/diff_commits.py $(BUILD_DIR)/c2_$*_golden.log $(BUILD_DIR)/c2_$*_lat30_rtl.log \
+		--dump-golden $(BUILD_DIR)/c2_$*_golden_mem.bin \
+		--dump-rtl $(BUILD_DIR)/c2_$*_lat30_rtl_mem.bin
+	@echo "=== Verifying C2 (random-wait, seed=42): $* ==="
+	$(BUILD_DIR)/Vtop_c2 $(BUILD_DIR)/c2_$*.elf --random-wait --seed 42 --log $(BUILD_DIR)/c2_$*_rand_rtl.log --dump $(BUILD_DIR)/c2_$*_rand_rtl_mem.bin
+	uv run python3 sim_py/diff_commits.py $(BUILD_DIR)/c2_$*_golden.log $(BUILD_DIR)/c2_$*_rand_rtl.log \
+		--dump-golden $(BUILD_DIR)/c2_$*_golden_mem.bin \
+		--dump-rtl $(BUILD_DIR)/c2_$*_rand_rtl_mem.bin
+
+c2: $(addprefix c2_test_,$(C2_KERNELS))
+
+# --- C3: 5-Stage Pipelined RV32I CPU ---
+C3_LATENCIES ?= 1 30 100
+
+$(BUILD_DIR)/c3_%.elf: sw/common/link.ld sw/common/crt0.S sw/common/tiny_gpu.h sw/kernels/%/main.c
+	@mkdir -p $(BUILD_DIR)
+	$(CC) $(CFLAGS_C1) $(INCLUDES) -T sw/common/link.ld sw/common/crt0.S sw/kernels/$*/main.c -o $@
+	$(OBJDUMP) -d $@ > $(BUILD_DIR)/c3_$*.dis
+
+$(BUILD_DIR)/c3_%_golden.log $(BUILD_DIR)/c3_%_golden_mem.bin: $(BUILD_DIR)/c3_%.elf sim_py/golden_sim.py
+	uv run python3 sim_py/golden_sim.py $< --mode=c1 --log=$(BUILD_DIR)/c3_$*_golden.log --dump=$(BUILD_DIR)/c3_$*_golden_mem.bin
+
+$(BUILD_DIR)/Vtop_c3: $(C3_RTL) verif/sim_main_c3.cpp verif/sim_common.hpp
+	@mkdir -p $(BUILD_DIR)/obj_dir_c3
+	verilator -Wall --cc --exe --build -j 0 \
+		--Mdir $(BUILD_DIR)/obj_dir_c3 \
+		--top-module top \
+		-o $(abspath $(BUILD_DIR))/Vtop_c3 \
+		$(C3_RTL) $(abspath verif/sim_main_c3.cpp)
+
+c3_test_%: $(BUILD_DIR)/c3_%_golden.log $(BUILD_DIR)/Vtop_c3 $(BUILD_DIR)/c3_%.elf
+	@for lat in $(C3_LATENCIES); do \
+		echo "=== Verifying C3 (dmem=$$lat): $* ==="; \
+		$(BUILD_DIR)/Vtop_c3 $(BUILD_DIR)/c3_$*.elf --dmem-latency $$lat --log $(BUILD_DIR)/c3_$*_lat$${lat}_rtl.log --dump $(BUILD_DIR)/c3_$*_lat$${lat}_rtl_mem.bin || exit 1; \
+		uv run python3 sim_py/diff_commits.py $(BUILD_DIR)/c3_$*_golden.log $(BUILD_DIR)/c3_$*_lat$${lat}_rtl.log \
+			--dump-golden $(BUILD_DIR)/c3_$*_golden_mem.bin \
+			--dump-rtl $(BUILD_DIR)/c3_$*_lat$${lat}_rtl_mem.bin || exit 1; \
+	done
+	@echo "=== Verifying C3 (random-wait, seed=42): $* ==="
+	$(BUILD_DIR)/Vtop_c3 $(BUILD_DIR)/c3_$*.elf --random-wait --seed 42 --log $(BUILD_DIR)/c3_$*_rand_rtl.log --dump $(BUILD_DIR)/c3_$*_rand_rtl_mem.bin
+	uv run python3 sim_py/diff_commits.py $(BUILD_DIR)/c3_$*_golden.log $(BUILD_DIR)/c3_$*_rand_rtl.log \
+		--dump-golden $(BUILD_DIR)/c3_$*_golden_mem.bin \
+		--dump-rtl $(BUILD_DIR)/c3_$*_rand_rtl_mem.bin
+
+c3: $(addprefix c3_test_,$(C3_KERNELS))
 
 # --- G1: Single-Warp 4-Lane SIMT ---
 $(BUILD_DIR)/g1_%.elf: sw/common/link.ld sw/common/crt0.S sw/common/tiny_gpu.h sw/kernels/%/main.c

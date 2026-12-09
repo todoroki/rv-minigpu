@@ -104,3 +104,26 @@
 ### 4. G4に向けた設計知見：LSU「同時1件」制限の解消が必須
 - **実測から見えた構造:** `03_mem_stream`（`mem_latency=100`）のストール内訳は `STALL_LSU` 62.0%・`STALL_RAW_MEM` 31.0% であり、ボトルネックは「RAW待ち」だけでなく「LSUが1件の処理中で次のLoad/Storeを出せない（メモリアクセスの直列化）」点にある。
 - **G4での方針:** G3のまま 4 Warp を載せると全 Warp のメモリアクセスが単一LSUで直列化されてしまい、マルチWarpによる遅延隠蔽の効果が出ない。G4では **`mem_req_tag = wid` を活かして Warp ごとに同時に複数トランザクションを捌けるLSU**（さらに可能であれば Store の posted write 化）へ拡張する必要がある。
+
+---
+
+## C2（Multi-Cycle RV32I ＋ `valid/ready` メモリI/F）構築時の記録
+
+### 1. C3への流用を見据えたハーバード分離とモジュール分割
+- **ハーバード分離の維持:** IMEMとDMEMを独立した `valid/ready` ポートに分けることで、C3（5段パイプライン）でのIF/MEM間構造ハザードを回避し、同じI/Fのまま移行できるようにした。
+- **FF出力ドライブとプロトコル安定性チェッカ:** `imem_req_valid` / `dmem_req_valid` は必ず `state` と `req_sent` のFFのみから生成し、`sim_main_c2.cpp` 側でも「`req_valid && !req_ready` の次サイクルで信号変化がないか」を毎サイクル検査してハンドシェイクの安全性を保証した。
+
+### 2. `tiny_gpu.h` のCPUフォールバックと共通ベンチマーク化
+- `sw/common/tiny_gpu.h` に `#ifdef GPU_SIMT` 分岐を設けたことで、`03_mem_stream`（`A[i] * 3` 含む）を無改造のまま `-march=rv32i`（C2/C3）と `-march=rv32i_zmmul_zicsr`（G3/G4）の双方でビルド・比較できるようになった。
+
+---
+
+## C3（5段パイプライン RV32I CPU）構築時の記録
+
+### 1. フォワーディングと優先順位の厳密化
+- **全経路フォワーディング:** `EX/MEM` (`!ex_mem_is_load`, `JAL/JALR` は `PC+4`) ＞ `MEM/WB` ＞ `RegFile`（`WB→ID` 内部バイパス付き）とし、`execute.sv` の演算・分岐比較・`JALR` ターゲット計算・Store 用 `rs2`（`ex_fwd_rs2`）のすべてに最新値が届く構造にした。
+- **更新優先順位:** `mem_stall`（全段凍結・WB副作用抑止） ＞ `ex_redirect`（`PC` 更新＋2命令フラッシュ） ＞ `load_use_stall`（`IF/ID` 保持＋バブル挿入） ＞ 通常前進。`mem_stall` 中に `WB` が重複コミットしないよう `!mem_stall` ゲートを徹底した。
+
+### 2. `EXIT` の投機フェッチ防止と CPU vs GPU 対比結果
+- `exit_in_pipe` で `EXIT` 以降の投機フェッチを止めつつ、先行分岐の `ex_redirect` で投機 `EXIT` が取り消されるケースも `00_pipe_hazard` で検証した。
+- `03_mem_stream` の実測により、`dmem-latency=1` では C3（IPC `0.722`）が高速だが、`dmem-latency=100` では C3 も `STALL_DMEM` 95.2%（IPC `0.042`）まで沈むことが数値で示された。
