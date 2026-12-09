@@ -55,28 +55,28 @@ int main(void) {
         : "t0", "t1", "memory"
     );
 
-    /* 5. JAL / JALR PC+4 (ra) forwarding + forwarding into JALR target */
+    /* 5. JAL / JALR PC+4 (ra) check + forwarding into JALR target */
     asm volatile(
+        "la   t4, 1f\n"
         "jal  ra, 1f\n"
         "addi t0, zero, 99\n"
         "nop\n"
         "1:\n"
-        "sub  t1, ra, ra\n"
-        "addi t1, t1, 55\n"
+        "sub  t1, ra, t4\n"
         "sw   t1, 20(%0)\n"
         "la   t0, 2f\n"
+        "la   t4, 2f\n"
         "addi t0, t0, 4\n"
         "jalr ra, 0(t0)\n"
         "li   t2, 111\n"
         "li   t2, 222\n"
         "2:\n"
         "nop\n"
-        "sub  t3, ra, ra\n"
-        "addi t3, t3, 66\n"
+        "sub  t3, ra, t4\n"
         "sw   t3, 24(%0)\n"
         :
         : "r"(out)
-        : "ra", "t0", "t1", "t2", "t3", "memory"
+        : "ra", "t0", "t1", "t2", "t3", "t4", "memory"
     );
 
     /* 6. Load-Use hazard (ALU and Branch immediately after lw) */
@@ -114,10 +114,10 @@ int main(void) {
         : "t0", "t1", "t2", "memory"
     );
 
-    /* 8. mem_stall in MEM concurrent with ex_redirect in EX (lw followed by taken branch) */
+    /* 8. mem_stall in MEM concurrent with ex_redirect in EX (lw immediately followed by taken branch) */
     asm volatile(
-        "lw   t0, 12(%1)\n"
         "li   t1, 1\n"
+        "lw   t0, 12(%1)\n"
         "beq  t1, t1, 6f\n"
         "sw   t1, 48(%0)\n"
         "sw   t1, 52(%0)\n"
